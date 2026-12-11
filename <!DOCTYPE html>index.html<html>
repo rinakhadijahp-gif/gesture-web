@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand Gesture Recognition</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #111;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px;
+      gap: 12px;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    button {
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      background: #2563eb;
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      max-width: 480px;
+      aspect-ratio: 3 / 4;
+      background: #000;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* Efek cermin */
+    }
+    #gestureText {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      right: 16px;
+      z-index: 3;
+      font-size: 28px;
+      font-weight: 800;
+      color: #000;
+      background: rgba(255, 255, 255, 0.85);
+      padding: 8px 14px;
+      border-radius: 10px;
+      text-align: center;
+      display: none;
+    }
+    #status {
+      font-size: 13px;
+      color: #cbd5e1;
+      text-align: center;
+      max-width: 480px;
+    }
+  </style>
+</head>
+<body>
+  <div class="controls">
+    <button id="startBtn">Nyalakan Kamera</button>
+    <button id="switchCamBtn" disabled>Ganti Kamera</button>
+  </div>
+
+  <div class="stage">
+    <div id="gestureText"></div>
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <p id="status">Siap. Tekan "Nyalakan Kamera" untuk mulai.</p>
+
+  <script type="module">
+    import {
+      HandLandmarker,
+      FilesetResolver,
+      DrawingUtils
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.getElementById("webcam");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+    const gestureEl = document.getElementById("gestureText");
+    const statusEl = document.getElementById("status");
+    const startBtn = document.getElementById("startBtn");
+    const switchCamBtn = document.getElementById("switchCamBtn");
+
+    let handLandmarker = null;
+    let drawingUtils = null;
+    let stream = null;
+    let facingMode = "user"; // "user" = depan, "environment" = belakang
+    let running = false;
+    let lastVideoTime = -1;
+
+    function jarakTitik(p1, p2) {
+      return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    }
+
+    function deteksiGestur(landmarks) {
+      // 4: thumb_tip, 8: index_tip, 6: index_base
+      // 12: middle_tip, 10: middle_base
+      // 16: ring_tip, 14: ring_base
+      // 20: pinky_tip, 18: pinky_base
+      const thumbTip = landmarks[4];
+      const indexTip = landmarks[8];
+      const indexBase = landmarks[6];
+      const middleTip = landmarks[12];
+      const middleBase = landmarks[10];
+      const ringTip = landmarks[16];
+      const ringBase = landmarks[14];
+      const pinkyTip = landmarks[20];
+      const pinkyBase = landmarks[18];
+
+      const indexUp = indexTip.y < indexBase.y;
+      const middleUp = middleTip.y < middleBase.y;
+      const ringUp = ringTip.y < ringBase.y;
+      const pinkyUp = pinkyTip.y < pinkyBase.y;
+
+      // 1. Telapak tangan terbuka -> "Halo Guys"
+      if (indexUp && middleUp && ringUp && pinkyUp) {
+        return "Halo Guys";
+      }
+
+      // 2. Hanya jari telunjuk tegak -> "Nama guwe"
+      if (indexUp && !middleUp && !ringUp && !pinkyUp) {
+        return "Nama guwe";
+      }
+
+      // 3. Jempol & telunjuk saling mendekat -> "hamim al Khobar"
+      if (jarakTitik(thumbTip, indexTip) < 0.06 && !middleUp && !ringUp) {
+        return "hamim al Khobar";
+      }
+
+      // 4. Telunjuk + kelingking tegak -> "kaloa"
+      if (indexUp && pinkyUp && !middleUp && !ringUp) {
+        return "kaloa";
+      }
+
+      return "";
+    }
+
+    async function initModel() {
+      if (handLandmarker) return;
+      statusEl.textContent = "Memuat model MediaPipe Hand Landmarker...";
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.7,
+        minHandPresenceConfidence: 0.6,
+        minTrackingConfidence: 0.6
+      });
+      drawingUtils = new DrawingUtils(ctx);
+    }
+
+    async function startCamera() {
+      try {
+        startBtn.disabled = true;
+        await initModel();
+
+        if (stream) {
+          stream.getTracks().forEach((track) => track.stop());
+        }
+
+        statusEl.textContent = "Mengakses kamera...";
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+
+        running = true;
+        switchCamBtn.disabled = false;
+        statusEl.textContent = "Kamera aktif. Arahkan tangan ke kamera.";
+        requestAnimationFrame(predictLoop);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent =
+          "Gagal mengakses kamera/model: " + (err.message || err);
+        startBtn.disabled = false;
+      }
+    }
+
+    function predictLoop() {
+      if (!running) return;
+
+      if (video.currentTime !== lastVideoTime && video.readyState >= 2) {
+        lastVideoTime = video.currentTime;
+        const results = handLandmarker.detectForVideo(video, performance.now());
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        let teks = "";
+        if (results.landmarks && results.landmarks.length > 0) {
+          for (const landmarks of results.landmarks) {
+            drawingUtils.drawConnectors(
+              landmarks,
+              HandLandmarker.HAND_CONNECTIONS,
+              { color: "#22c55e", lineWidth: 3 }
+            );
+            drawingUtils.drawLandmarks(landmarks, {
+              color: "#ef4444",
+              lineWidth: 2,
+              radius: 3
+            });
+            teks = deteksiGestur(landmarks);
+          }
+        }
+
+        if (teks) {
+          gestureEl.textContent = teks;
+          gestureEl.style.display = "block";
+        } else {
+          gestureEl.textContent = "";
+          gestureEl.style.display = "none";
+        }
+      }
+
+      requestAnimationFrame(predictLoop);
+    }
+
+    startBtn.addEventListener("click", startCamera);
+
+    switchCamBtn.addEventListener("click", async () => {
+      facingMode = facingMode === "user" ? "environment" : "user";
+      await startCamera();
+    });
+  </script>
+</body>
+</html>
+
